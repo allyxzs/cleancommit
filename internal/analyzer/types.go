@@ -90,8 +90,8 @@ func (r *Result) Blocked(failOn string) bool {
 
 // RuleInfo descreve uma regra embutida (usado por `cleancommit rules`).
 type RuleInfo struct {
-	ID          string
-	Category    string
-	Severity    Severity
-	Description string
+	ID          string   `json:"id"`
+	Category    string   `json:"category"`
+	Severity    Severity `json:"severity"`
+	Description string   `json:"description"`
 }

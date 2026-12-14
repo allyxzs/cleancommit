@@ -46,10 +46,18 @@ func (a *Analyzer) scopeFindings(files []*git.FileChange) []Finding {
 
 		if kind == classify.Generated {
 			if f.Status != git.StatusDeleted {
-				if m, ok := classify.Manifest(f.Path); ok && !changed[m] {
-					fd := scopeFinding("lockfile-only", fmt.Sprintf("Lockfile mudou sem %s — atualização acidental de dependências?", m))
-					fd.File = f.Path
-					out = append(out, fd)
+				if ms, ok := classify.Manifests(f.Path); ok {
+					manifestChanged := false
+					for _, m := range ms {
+						if changed[m] {
+							manifestChanged = true
+						}
+					}
+					if !manifestChanged {
+						fd := scopeFinding("lockfile-only", fmt.Sprintf("Lockfile mudou sem %s — atualização acidental de dependências?", strings.Join(ms, " nem ")))
+						fd.File = f.Path
+						out = append(out, fd)
+					}
 				}
 			}
 			continue

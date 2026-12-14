@@ -19,14 +19,19 @@ type Style struct {
 }
 
 // ColorEnabled decide se vale usar cores no arquivo de saída informado.
+// Precedência: --no-color, FORCE_COLOR/CLICOLOR_FORCE (≠ 0), NO_COLOR
+// (presença, mesmo vazia), CLICOLOR=0, TERM=dumb, e por fim ser um terminal.
 func ColorEnabled(noColor bool, f *os.File) bool {
-	if noColor || os.Getenv("NO_COLOR") != "" {
+	if noColor {
 		return false
 	}
-	if os.Getenv("CLICOLOR_FORCE") == "1" || os.Getenv("FORCE_COLOR") != "" {
+	if envForcesColor("FORCE_COLOR") || envForcesColor("CLICOLOR_FORCE") {
 		return true
 	}
-	if os.Getenv("TERM") == "dumb" {
+	if _, ok := os.LookupEnv("NO_COLOR"); ok {
+		return false
+	}
+	if os.Getenv("CLICOLOR") == "0" || os.Getenv("TERM") == "dumb" {
 		return false
 	}
 	info, err := f.Stat()
@@ -34,6 +39,11 @@ func ColorEnabled(noColor bool, f *os.File) bool {
 		return false
 	}
 	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func envForcesColor(name string) bool {
+	v, ok := os.LookupEnv(name)
+	return ok && v != "" && v != "0" && !strings.EqualFold(v, "false")
 }
 
 func (s Style) wrap(code, text string) string {

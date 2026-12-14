@@ -21,7 +21,7 @@ import (
 )
 
 // version pode ser sobrescrita no build: -ldflags "-X main.version=1.2.3"
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -45,6 +45,9 @@ func run(args []string) int {
 	case "rules":
 		return cmdRules(args[1:])
 	case "version", "--version", "-v":
+		if len(args) > 1 {
+			return fail(fmt.Errorf("version não aceita argumentos: %q", args[1]))
+		}
 		fmt.Println("cleancommit " + version)
 		return 0
 	case "help", "--help", "-h":
@@ -74,7 +77,10 @@ Comandos:
   version          Mostra a versão
 
 Opções do check:
-  --working        Analisa o diretório de trabalho (vs HEAD) em vez do stage
+  --working        Analisa o diretório de trabalho (vs HEAD, incluindo
+                   arquivos não rastreados) em vez do stage
+  --range A..B     Analisa um intervalo de commits (A...B usa o merge-base;
+                   só A significa A..HEAD)
   --json           Saída em JSON
   --fail-on NÍVEL  error (padrão), warning, info ou never
   --config CAMINHO Usa outro arquivo de configuração
@@ -82,8 +88,14 @@ Opções do check:
 
 Opções do suggest:
   --plain          Imprime só a mensagem (ótimo para scripts)
-  --commit         Faz o commit com a mensagem sugerida
+  --commit         Faz o commit com a mensagem sugerida (só do stage, e só
+                   se a checagem não bloquear)
+  --working        Sugere a partir do diretório de trabalho
+  --range A..B     Sugere a partir de um intervalo de commits
   --lang pt|en     Idioma do assunto
+
+Opções do rules:
+  --json           Lista as regras em JSON
 
 Variáveis de ambiente:
   CLEANCOMMIT_SKIP=1   pula a checagem do hook
@@ -91,6 +103,8 @@ Variáveis de ambiente:
 
 Exemplos:
   cleancommit
+  cleancommit check --working
+  cleancommit check --range origin/main..HEAD
   cleancommit suggest --plain
   cleancommit hook install --with-msg
 `)
@@ -111,6 +125,15 @@ func parse(fs *flag.FlagSet, args []string) (int, bool) {
 		return 2, true
 	}
 	return 0, false
+}
+
+// noPositional rejeita argumentos posicionais: um typo não pode virar
+// uma checagem silenciosa do stage.
+func noPositional(fs *flag.FlagSet) int {
+	if fs.NArg() > 0 {
+		return fail(fmt.Errorf("argumento inesperado %q (veja cleancommit --help)", fs.Arg(0)))
+	}
+	return -1
 }
 
 type env struct {
@@ -141,22 +164,50 @@ type jsonOutput struct {
 	Tool             string             `json:"tool"`
 	Version          string             `json:"version"`
 	Mode             string             `json:"mode"`
+	Range            string             `json:"range,omitempty"`
 	Blocked          bool               `json:"blocked"`
 	Summary          analyzer.Summary   `json:"summary"`
 	Findings         []analyzer.Finding `json:"findings"`
 	SuggestedMessage string             `json:"suggested_message,omitempty"`
 }
 
+// loadChanges resolve --working/--range/stage e devolve os arquivos, o nome
+// de máquina do modo (JSON) e o rótulo humano (terminal).
+func loadChanges(e *env, working bool, rangeSpec string) ([]*git.FileChange, string, string, error) {
+	switch {
+	case rangeSpec != "":
+		rng, err := e.repo.ParseRange(rangeSpec)
+		if err != nil {
+			return nil, "", "", err
+		}
+		files, err := e.repo.ChangesRange(rng)
+		return files, "range", "no intervalo " + rangeSpec, err
+	case working:
+		files, err := e.repo.Changes(git.Working)
+		return files, "working", "no diretório de trabalho", err
+	default:
+		files, err := e.repo.Changes(git.Staged)
+		return files, "staged", "em stage", err
+	}
+}
+
 func cmdCheck(args []string) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	working := fs.Bool("working", false, "analisa o diretório de trabalho (vs HEAD) em vez do stage")
-	asJSON := fs.Bool("json", false, "saída em JSON")
+	rangeSpec := fs.String("range", "", "analisa um intervalo de commits (A..B, A...B ou A)")
 	hook := fs.Bool("hook", false, "modo Git hook (usado pelo pre-commit)")
 	noColor := fs.Bool("no-color", false, "desativa cores")
 	cfgPath := fs.String("config", "", "caminho do arquivo de configuração")
 	failOn := fs.String("fail-on", "", "nível que bloqueia: error, warning, info ou never")
+	asJSON := fs.Bool("json", false, "saída em JSON")
 	if code, stop := parse(fs, args); stop {
 		return code
+	}
+	if code := noPositional(fs); code >= 0 {
+		return code
+	}
+	if *working && *rangeSpec != "" {
+		return fail(fmt.Errorf("--working e --range não combinam"))
 	}
 
 	if *hook && os.Getenv("CLEANCOMMIT_SKIP") == "1" {
@@ -174,11 +225,7 @@ func cmdCheck(args []string) int {
 		e.cfg.FailOn = lvl
 	}
 
-	mode, label := git.Staged, "em stage"
-	if *working {
-		mode, label = git.Working, "no diretório de trabalho"
-	}
-	files, err := e.repo.Changes(mode)
+	files, modeName, label, err := loadChanges(e, *working, *rangeSpec)
 	if err != nil {
 		return fail(err)
 	}
@@ -209,7 +256,8 @@ func cmdCheck(args []string) int {
 		payload := jsonOutput{
 			Tool:     "cleancommit",
 			Version:  version,
-			Mode:     label,
+			Mode:     modeName,
+			Range:    *rangeSpec,
 			Blocked:  blocked,
 			Summary:  res.Summary,
 			Findings: res.Findings,
@@ -235,6 +283,7 @@ func cmdCheck(args []string) int {
 func cmdSuggest(args []string) int {
 	fs := flag.NewFlagSet("suggest", flag.ContinueOnError)
 	working := fs.Bool("working", false, "usa o diretório de trabalho (vs HEAD) em vez do stage")
+	rangeSpec := fs.String("range", "", "sugere a partir de um intervalo de commits (A..B)")
 	plain := fs.Bool("plain", false, "imprime só a mensagem")
 	doCommit := fs.Bool("commit", false, "faz o commit com a mensagem sugerida")
 	lang := fs.String("lang", "", "idioma do assunto: pt ou en")
@@ -242,6 +291,18 @@ func cmdSuggest(args []string) int {
 	cfgPath := fs.String("config", "", "caminho do arquivo de configuração")
 	if code, stop := parse(fs, args); stop {
 		return code
+	}
+	if code := noPositional(fs); code >= 0 {
+		return code
+	}
+	if *plain && *doCommit {
+		return fail(fmt.Errorf("--plain e --commit não combinam"))
+	}
+	if *working && *rangeSpec != "" {
+		return fail(fmt.Errorf("--working e --range não combinam"))
+	}
+	if *doCommit && (*working || *rangeSpec != "") {
+		return fail(fmt.Errorf("--commit só vale para o stage: a mensagem tem que ser do que vai entrar no commit"))
 	}
 
 	e, err := setup(*cfgPath)
@@ -256,11 +317,7 @@ func cmdSuggest(args []string) int {
 		}
 	}
 
-	mode := git.Staged
-	if *working {
-		mode = git.Working
-	}
-	files, err := e.repo.Changes(mode)
+	files, _, _, err := loadChanges(e, *working, *rangeSpec)
 	if err != nil {
 		return fail(err)
 	}
@@ -274,6 +331,18 @@ func cmdSuggest(args []string) int {
 	case *plain:
 		fmt.Println(s.Message())
 	case *doCommit:
+		// suggest --commit não é um atalho para pular a checagem.
+		an, err := analyzer.New(e.cfg)
+		if err != nil {
+			return fail(err)
+		}
+		res := an.Analyze(files)
+		if res.Blocked(e.cfg.FailOn) {
+			st := report.Style{On: report.ColorEnabled(*noColor, os.Stderr)}
+			report.Render(os.Stderr, res, st, report.Options{Mode: "em stage", FailOn: e.cfg.FailOn, Blocked: true})
+			fmt.Fprintln(os.Stderr, "cleancommit: commit cancelado pela checagem (corrija os itens acima)")
+			return 1
+		}
 		if err := e.repo.Commit(s.Header(), s.Body, s.Footer); err != nil {
 			return fail(err)
 		}
@@ -295,6 +364,9 @@ func cmdHook(args []string) int {
 	force := fs.Bool("force", false, "anexa o bloco a um hook existente que não é do CleanCommit")
 	noColor := fs.Bool("no-color", false, "desativa cores")
 	if code, stop := parse(fs, args[1:]); stop {
+		return code
+	}
+	if code := noPositional(fs); code >= 0 {
 		return code
 	}
 
@@ -391,6 +463,9 @@ func cmdInit(args []string) int {
 	if code, stop := parse(fs, args); stop {
 		return code
 	}
+	if code := noPositional(fs); code >= 0 {
+		return code
+	}
 	repo, err := git.Open()
 	if err != nil {
 		return fail(err)
@@ -409,8 +484,20 @@ func cmdInit(args []string) int {
 func cmdRules(args []string) int {
 	fs := flag.NewFlagSet("rules", flag.ContinueOnError)
 	noColor := fs.Bool("no-color", false, "desativa cores")
+	asJSON := fs.Bool("json", false, "lista as regras em JSON")
 	if code, stop := parse(fs, args); stop {
 		return code
+	}
+	if code := noPositional(fs); code >= 0 {
+		return code
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(analyzer.Catalog()); err != nil {
+			return fail(err)
+		}
+		return 0
 	}
 	st := report.Style{On: report.ColorEnabled(*noColor, os.Stdout)}
 	report.RenderRules(os.Stdout, analyzer.Catalog(), st)

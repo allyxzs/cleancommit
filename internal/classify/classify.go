@@ -29,23 +29,31 @@ func set(items ...string) map[string]bool {
 	return m
 }
 
-var lockToManifest = map[string]string{
-	"package-lock.json":   "package.json",
-	"npm-shrinkwrap.json": "package.json",
-	"yarn.lock":           "package.json",
-	"pnpm-lock.yaml":      "package.json",
-	"bun.lockb":           "package.json",
-	"Cargo.lock":          "Cargo.toml",
-	"go.sum":              "go.mod",
-	"poetry.lock":         "pyproject.toml",
-	"Pipfile.lock":        "Pipfile",
-	"Gemfile.lock":        "Gemfile",
-	"composer.lock":       "composer.json",
+// lockToManifests mapeia lockfiles para o(s) manifesto(s) correspondente(s).
+// Mais de um quando há alternativas (deno.json ou deno.jsonc, por exemplo).
+var lockToManifests = map[string][]string{
+	"package-lock.json":   {"package.json"},
+	"npm-shrinkwrap.json": {"package.json"},
+	"yarn.lock":           {"package.json"},
+	"pnpm-lock.yaml":      {"package.json"},
+	"bun.lockb":           {"package.json"},
+	"bun.lock":            {"package.json"},
+	"Cargo.lock":          {"Cargo.toml"},
+	"go.sum":              {"go.mod"},
+	"poetry.lock":         {"pyproject.toml"},
+	"uv.lock":             {"pyproject.toml"},
+	"Pipfile.lock":        {"Pipfile"},
+	"Gemfile.lock":        {"Gemfile"},
+	"composer.lock":       {"composer.json"},
+	"deno.lock":           {"deno.json", "deno.jsonc"},
+	"Podfile.lock":        {"Podfile"},
+	"flake.lock":          {"flake.nix"},
+	"gradle.lockfile":     {"build.gradle", "build.gradle.kts"},
 }
 
 var (
 	docExts    = set("md", "mdx", "rst", "txt", "adoc", "org")
-	configExts = set("json", "yaml", "yml", "toml", "ini", "cfg", "conf", "env")
+	configExts = set("json", "jsonc", "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "properties")
 	assetExts  = set("png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "woff", "woff2", "ttf", "eot", "mp4", "mp3", "pdf")
 	depsFiles  = set("package.json", "go.mod", "cargo.toml", "pyproject.toml", "pipfile", "gemfile", "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "setup.py", "setup.cfg")
 	buildFiles = set("makefile", "cmakelists.txt", ".dockerignore", "justfile")
@@ -54,21 +62,35 @@ var (
 
 // IsLockfile informa se o arquivo é um lockfile conhecido.
 func IsLockfile(p string) bool {
-	_, ok := lockToManifest[pathpkg.Base(p)]
+	_, ok := lockToManifests[pathpkg.Base(p)]
 	return ok
 }
 
-// Manifest devolve o manifesto correspondente a um lockfile (mesmo diretório).
-func Manifest(p string) (string, bool) {
-	m, ok := lockToManifest[pathpkg.Base(p)]
+// Manifests devolve os manifestos correspondentes a um lockfile (mesmo diretório).
+func Manifests(p string) ([]string, bool) {
+	ms, ok := lockToManifests[pathpkg.Base(p)]
 	if !ok {
-		return "", false
+		return nil, false
 	}
 	dir := pathpkg.Dir(p)
-	if dir == "." {
-		return m, true
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		if dir == "." {
+			out[i] = m
+		} else {
+			out[i] = dir + "/" + m
+		}
 	}
-	return dir + "/" + m, true
+	return out, true
+}
+
+// Manifest devolve o primeiro manifesto correspondente a um lockfile.
+func Manifest(p string) (string, bool) {
+	ms, ok := Manifests(p)
+	if !ok || len(ms) == 0 {
+		return "", false
+	}
+	return ms[0], true
 }
 
 // IsGenerated informa se o arquivo parece gerado por ferramenta.
@@ -111,7 +133,8 @@ func Of(p string) Kind {
 	case strings.HasPrefix(lower, ".github/workflows/"), strings.HasPrefix(lower, ".circleci/"),
 		base == ".gitlab-ci.yml", base == "jenkinsfile", base == ".travis.yml", base == "azure-pipelines.yml":
 		return CI
-	case depsFiles[base], strings.HasPrefix(base, "requirements") && ext == "txt":
+	case depsFiles[base], strings.HasPrefix(base, "requirements") && ext == "txt",
+		hasDir(dirs, "requirements") && ext == "txt", base == "deno.json" || base == "deno.jsonc":
 		return Deps
 	case buildFiles[base], strings.HasPrefix(base, "dockerfile"), strings.HasPrefix(base, "docker-compose"):
 		return Build

@@ -11,10 +11,11 @@ type lineRule struct {
 	Category string
 	Severity Severity
 	Re       *regexp.Regexp
-	Exts     map[string]bool  // nil = qualquer extensão
-	Paths    []*regexp.Regexp // vazio = qualquer caminho (regras personalizadas)
+	Exts     map[string]bool // nil = qualquer extensão
+	Paths    globSet         // vazio = qualquer caminho (regras personalizadas)
 	Message  string
 	CodeOnly bool // ignora documentação e arquivos gerados
+	filter   func(match string) bool
 }
 
 func newRule(id, category string, sev Severity, pattern, exts, message string, codeOnly bool) lineRule {
@@ -36,7 +37,7 @@ func newRule(id, category string, sev Severity, pattern, exts, message string, c
 }
 
 func (r *lineRule) applies(path string) bool {
-	if len(r.Paths) > 0 && !matchAny(r.Paths, path) {
+	if len(r.Paths) > 0 && !r.Paths.match(path) {
 		return false
 	}
 	if r.Exts != nil && !r.Exts[fileExt(path)] {
@@ -58,17 +59,21 @@ func builtinLineRules() []lineRule {
 	const js = "js,jsx,ts,tsx,mjs,cjs,vue,svelte"
 	return []lineRule{
 		// Conflitos e segredos: valem para qualquer tipo de arquivo.
-		newRule("conflict-marker", "conflict", Error, `^(<{7}|>{7})(\s|$)`, "", "Marcador de conflito de merge não resolvido", false),
+		newRule("conflict-marker", "conflict", Error, `^(<{7}|>{7}|\|{7})(\s|$)`, "", "Marcador de conflito de merge não resolvido", false),
 		newRule("aws-access-key", "secret", Error, `\bAKIA[0-9A-Z]{16}\b`, "", "Possível chave de acesso da AWS", false),
 		newRule("private-key", "secret", Error, `-----BEGIN ([A-Z]+ )*PRIVATE KEY-----`, "", "Chave privada dentro do código", false),
 		newRule("github-token", "secret", Error, `\bgh[pousr]_[A-Za-z0-9]{36,}\b`, "", "Possível token do GitHub", false),
 		newRule("slack-token", "secret", Error, `\bxox[abprs]-[A-Za-z0-9-]{10,}`, "", "Possível token do Slack", false),
-		newRule("hardcoded-secret", "secret", Warning, `(?i)\b\w*(api[_-]?key|secret|passw(or)?d|token)\w*["']?\s*[:=]\s*["'][^"'\s]{8,}["']`, "", "Possível segredo fixo no código", false),
+		newRule("jwt-token", "secret", Error, `\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`, "", "Possível token JWT fixo no código", false),
+		newRule("google-api-key", "secret", Error, `\bAIza[0-9A-Za-z_-]{35}\b`, "", "Possível chave de API do Google", false),
+		newRule("stripe-key", "secret", Error, `\b[sr]k_live_[0-9A-Za-z]{16,}\b`, "", "Possível chave secreta do Stripe (live)", false),
+		newRule("npm-token", "secret", Error, `\bnpm_[0-9A-Za-z]{36}\b`, "", "Possível token do npm", false),
+		hardcodedSecretRule(),
 
 		// Código de depuração.
 		newRule("js-console", "debug", Warning, `\bconsole\.(log|debug|trace|dir|table)\s*\(`, js, "console.* esquecido no código", true),
-		newRule("js-debugger", "debug", Error, `^\s*debugger\s*;?\s*$`, js, "Instrução debugger esquecida", true),
-		newRule("js-focused-test", "debug", Error, `\b(describe|it|test)\.only\s*\(`, js, "Teste focado (.only): os demais serão ignorados", false),
+		newRule("js-debugger", "debug", Error, `(^\s*|[;{}]\s*)debugger\s*(;|$|\})`, js, "Instrução debugger esquecida", true),
+		newRule("js-focused-test", "debug", Error, `\b(describe|it|test|context|specify)\.only\s*\(|\b(fdescribe|fit)\s*\(`, js, "Teste focado (.only): os demais serão ignorados", true),
 		newRule("py-breakpoint", "debug", Error, `\b(breakpoint\s*\(\s*\)|i?pdb\.set_trace\s*\(\s*\)|import\s+i?pdb\b)`, "py", "Breakpoint do depurador Python", true),
 		newRule("py-print", "debug", Info, `^\s*print\s*\(`, "py", "print() adicionado: é log de depuração?", true),
 		newRule("go-spew", "debug", Warning, `\bspew\.(Dump|Fdump|Sdump)\s*\(`, "go", "spew.Dump esquecido no código", true),
@@ -84,6 +89,36 @@ func builtinLineRules() []lineRule {
 		// Marcadores pendentes.
 		newRule("todo-marker", "marker", Info, `\b(TODO|FIXME|HACK|XXX)\b`, "", "Marcador pendente (TODO/FIXME/HACK) adicionado", true),
 	}
+}
+
+var placeholderValue = regexp.MustCompile(`(?i)^(changeme.*|change[-_ ]?me.*|example.*|placeholder.*|your[-_].*|x{4,}.*|\*{4,}.*|todo.*|redacted|dummy.*|sample.*|\$\{.*|<.*>)$`)
+
+// hardcodedSecretRule pega segredo fixo com ou sem aspas
+// (password = "...", password: hunter2hunter2, API_KEY=abc123...),
+// sem disparar para placeholders nem para referências a variáveis/ambiente.
+func hardcodedSecretRule() lineRule {
+	r := newRule("hardcoded-secret", "secret", Warning,
+		`(?i)\b\w*(api[_-]?key|secret|passw(or)?d|token|private[_-]?key)\w*["']?\s*[:=]\s*(["'][^"'\s]{8,}["']|[A-Za-z0-9_\-./+=]{12,})`,
+		"", "Possível segredo fixo no código", false)
+	r.filter = func(match string) bool {
+		i := strings.LastIndexAny(match, ":=")
+		if i < 0 {
+			return false
+		}
+		value := strings.TrimSpace(match[i+1:])
+		quoted := len(value) >= 2 && (value[0] == '"' || value[0] == '\'')
+		value = strings.Trim(value, `"'`)
+		if placeholderValue.MatchString(value) {
+			return false
+		}
+		if quoted {
+			return true
+		}
+		// Sem aspas, exigir um dígito: "token = configDoUsuario" e
+		// "secret = os.environ.get" são referências, não segredos.
+		return strings.ContainsAny(value, "0123456789")
+	}
+	return r
 }
 
 // fileSpec descreve arquivos que normalmente não deveriam ser commitados.
@@ -158,8 +193,9 @@ type fileRule struct {
 	ID       string
 	Severity Severity
 	re       *regexp.Regexp
-	except   []*regexp.Regexp
+	except   globSet
 	Message  string
+	custom   bool // veio de forbidden_files: vence allow_files e empates
 }
 
 func builtinFileRules() ([]fileRule, error) {

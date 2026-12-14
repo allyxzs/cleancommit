@@ -75,7 +75,7 @@ var vocabs = map[string]vocab{
 }
 
 var (
-	fixRe  = regexp.MustCompile(`(?i)\b(fix|bug|hotfix|corrig\w*|erro|error|panic|crash|null|nil|npe)\b`)
+	fixRe  = regexp.MustCompile(`(?i)\b(fix|bugfix|hotfix|corrig\w*|panic|crash)\b`)
 	jiraRe = regexp.MustCompile(`\b[A-Z][A-Z0-9]+-\d+\b`)
 	numRe  = regexp.MustCompile(`(?:^|[/_-])(\d{2,})(?:[/_-]|$)`)
 
@@ -117,7 +117,10 @@ func Build(files []*git.FileChange, branch, lang string) *Suggestion {
 	case only(classify.Deps):
 		typ, scopeOverride = "build", "deps"
 	case only(classify.Generated):
-		typ, scopeOverride = "chore", "deps"
+		typ = "chore"
+		if allLockfiles(rel) {
+			scopeOverride = "deps"
+		}
 	case only(classify.Build):
 		typ = "build"
 	case only(classify.Config):
@@ -152,6 +155,16 @@ func Build(files []*git.FileChange, branch, lang string) *Suggestion {
 			s.Subject = string(r[:keep]) + "…"
 		}
 	}
+	if over := utf8.RuneCountInString(s.Header()) - maxHeader; over > 0 && s.Scope != "" {
+		// Escopo gigante (pasta com nome enorme): encurta o escopo também,
+		// para o cabeçalho nunca passar do limite.
+		r := []rune(s.Scope)
+		if keep := len(r) - over; keep >= 3 {
+			s.Scope = string(r[:keep])
+		} else {
+			s.Scope = ""
+		}
+	}
 
 	switch typ {
 	case "feat", "fix", "refactor":
@@ -177,7 +190,19 @@ func relevant(files []*git.FileChange) []*git.FileChange {
 	return out
 }
 
+func allLockfiles(rel []*git.FileChange) bool {
+	for _, f := range rel {
+		if !classify.IsLockfile(f.Path) {
+			return false
+		}
+	}
+	return len(rel) > 0
+}
+
 func allWhitespace(rel []*git.FileChange) bool {
+	if len(rel) == 0 {
+		return false
+	}
 	for _, f := range rel {
 		if !f.WhitespaceOnly {
 			return false
@@ -386,7 +411,11 @@ func buildBody(v vocab, rel []*git.FileChange) string {
 		if i >= limit {
 			break
 		}
-		lines = append(lines, fmt.Sprintf("- %s (+%d -%d)", f.Path, len(f.Added), f.Removed))
+		if f.Binary {
+			lines = append(lines, fmt.Sprintf("- %s (binário)", f.Path))
+		} else {
+			lines = append(lines, fmt.Sprintf("- %s (+%d -%d)", f.Path, len(f.Added), f.Removed))
+		}
 	}
 	if len(files) > limit {
 		lines = append(lines, fmt.Sprintf(v.more, len(files)-limit))
@@ -398,7 +427,11 @@ func ticket(branch string) string {
 	if m := jiraRe.FindString(branch); m != "" {
 		return "Refs: " + m
 	}
-	if m := numRe.FindStringSubmatch(branch); m != nil {
+	for _, m := range numRe.FindAllStringSubmatch(branch, -1) {
+		// release-2026-12 e afins: ano não é número de issue.
+		if len(m[1]) == 4 && (strings.HasPrefix(m[1], "19") || strings.HasPrefix(m[1], "20")) {
+			continue
+		}
 		return "Refs: #" + m[1]
 	}
 	return ""

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -88,6 +89,9 @@ func Load(path string) (*Config, error) {
 	if err := dec.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: conteúdo extra depois do JSON da configuração", path)
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -114,16 +118,37 @@ func validSeverity(s string) bool {
 // Validate confere os valores e preenche padrões.
 func (c *Config) Validate() error {
 	c.FailOn = strings.ToLower(strings.TrimSpace(c.FailOn))
+	if c.FailOn == "" {
+		c.FailOn = "error"
+	}
 	if !ValidFailOn(c.FailOn) {
 		return fmt.Errorf("fail_on inválido %q (use error, warning, info ou never)", c.FailOn)
 	}
 	c.Language = strings.ToLower(strings.TrimSpace(c.Language))
+	if c.Language == "" {
+		c.Language = "pt"
+	}
 	if c.Language != "pt" && c.Language != "en" {
 		return fmt.Errorf("language inválido %q (use pt ou en)", c.Language)
 	}
 	l := c.Limits
 	if l.MaxFiles < 0 || l.MaxLines < 0 || l.MaxFileLines < 0 || l.MaxFileSizeKB < 0 {
 		return errors.New("limits não aceita valores negativos (use 0 para desativar)")
+	}
+
+	for _, list := range []struct {
+		name   string
+		values []string
+	}{
+		{"ignore_paths", c.IgnorePaths},
+		{"allow_files", c.AllowFiles},
+		{"disable", c.Disable},
+	} {
+		for i, v := range list.values {
+			if strings.TrimSpace(v) == "" || strings.TrimSpace(v) == "!" {
+				return fmt.Errorf("%s[%d]: padrão vazio", list.name, i)
+			}
+		}
 	}
 
 	seen := map[string]bool{}
@@ -137,6 +162,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("rules[%d]: id %q repetido", i, r.ID)
 		}
 		seen[r.ID] = true
+		for j, p := range r.Paths {
+			if strings.TrimSpace(p) == "" || strings.TrimSpace(p) == "!" {
+				return fmt.Errorf("rules[%d] (%s): paths[%d] vazio", i, r.ID, j)
+			}
+		}
 		if r.Pattern == "" {
 			return fmt.Errorf("rules[%d] (%s): o campo pattern é obrigatório", i, r.ID)
 		}

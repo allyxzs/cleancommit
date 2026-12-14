@@ -41,41 +41,79 @@ func Install(path, name string, force bool) (string, error) {
 	blk := block(name)
 	existing, err := os.ReadFile(path)
 	var content, action string
+	mode := os.FileMode(0o755)
 
 	switch {
 	case err != nil && os.IsNotExist(err):
 		content, action = "#!/bin/sh\n"+blk, "criado"
 	case err != nil:
 		return "", err
+	case strings.TrimSpace(string(existing)) == "":
+		content, action = "#!/bin/sh\n"+blk, "criado"
 	case strings.Contains(string(existing), markerStart):
+		if _, _, ok := blockBounds(string(existing)); !ok {
+			return "", fmt.Errorf("o hook %s tem um bloco do CleanCommit incompleto (sem %q); corrija ou apague o bloco manualmente", name, markerEnd)
+		}
 		content, action = replaceBlock(string(existing), blk), "atualizado"
 	default:
 		if !force {
 			return "", fmt.Errorf("já existe um hook %s que não é do CleanCommit (use --force para anexar o bloco ao final dele)", name)
 		}
-		text := string(existing)
-		if strings.HasPrefix(text, "#!") {
-			first := text
-			if i := strings.Index(text, "\n"); i >= 0 {
-				first = text[:i]
-			}
-			if !strings.Contains(first, "sh") {
-				return "", errors.New("o hook existente não é um script de shell; adicione manualmente a chamada `cleancommit check --hook`")
-			}
+		if shell := shebangShell(string(existing)); shell == "" {
+			return "", errors.New("o hook existente não é um script de shell compatível (sh/bash/zsh); adicione manualmente a chamada `cleancommit check --hook`")
 		}
+		text := string(existing)
 		if !strings.HasSuffix(text, "\n") {
 			text += "\n"
 		}
 		content, action = text+blk, "anexado"
 	}
+	if st, err := os.Stat(path); err == nil {
+		mode = st.Mode().Perm() | 0o100 // preserva permissões, garante execução
+	}
 
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		return "", err
+	}
+	// WriteFile não muda o modo de um arquivo que já existe.
+	if err := os.Chmod(path, mode); err != nil {
 		return "", err
 	}
 	return action, nil
+}
+
+// shebangShell devolve o shell do shebang se ele for compatível com o bloco
+// POSIX do CleanCommit; "" caso contrário (fish, csh, python...).
+func shebangShell(text string) string {
+	if !strings.HasPrefix(text, "#!") {
+		return ""
+	}
+	first := text
+	if i := strings.Index(text, "\n"); i >= 0 {
+		first = text[:i]
+	}
+	fields := strings.Fields(strings.TrimPrefix(first, "#!"))
+	if len(fields) == 0 {
+		return ""
+	}
+	interp := filepath.Base(fields[0])
+	if interp == "env" {
+		interp = ""
+		for _, f := range fields[1:] {
+			if !strings.HasPrefix(f, "-") && !strings.Contains(f, "=") {
+				interp = filepath.Base(f)
+				break
+			}
+		}
+	}
+	switch interp {
+	case "sh", "bash", "dash", "ash", "ksh", "zsh":
+		return interp
+	}
+	return ""
 }
 
 // Uninstall remove o bloco do CleanCommit. Devolve false se não havia bloco.
@@ -91,11 +129,21 @@ func Uninstall(path string) (bool, error) {
 	if !strings.Contains(text, markerStart) {
 		return false, nil
 	}
+	if _, _, ok := blockBounds(text); !ok {
+		return false, fmt.Errorf("bloco do CleanCommit incompleto em %s (sem %q); corrija ou apague o bloco manualmente", filepath.Base(path), markerEnd)
+	}
 	rest := removeBlock(text)
 	if t := strings.TrimSpace(rest); t == "" || t == "#!/bin/sh" {
 		return true, os.Remove(path)
 	}
-	return true, os.WriteFile(path, []byte(rest), 0o755)
+	mode := os.FileMode(0o755)
+	if st, err := os.Stat(path); err == nil {
+		mode = st.Mode().Perm()
+	}
+	if err := os.WriteFile(path, []byte(rest), mode); err != nil {
+		return false, err
+	}
+	return true, os.Chmod(path, mode)
 }
 
 // Installed informa se o hook contém o bloco do CleanCommit.

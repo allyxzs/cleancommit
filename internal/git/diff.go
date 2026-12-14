@@ -64,16 +64,31 @@ func ParseDiff(out string) []*FileChange {
 			cur.Status = StatusDeleted
 		case !inHunk && strings.HasPrefix(line, "rename from "):
 			cur.Status = StatusRenamed
-			cur.OldPath = strings.TrimPrefix(line, "rename from ")
+			cur.OldPath = unquotePath(strings.TrimPrefix(line, "rename from "))
 		case !inHunk && strings.HasPrefix(line, "rename to "):
 			cur.Status = StatusRenamed
-			cur.Path = strings.TrimPrefix(line, "rename to ")
+			cur.Path = unquotePath(strings.TrimPrefix(line, "rename to "))
+		case !inHunk && strings.HasPrefix(line, "copy from "):
+			cur.Status = StatusAdded
+			cur.OldPath = unquotePath(strings.TrimPrefix(line, "copy from "))
+		case !inHunk && strings.HasPrefix(line, "copy to "):
+			cur.Status = StatusAdded
+			cur.Path = unquotePath(strings.TrimPrefix(line, "copy to "))
 		case !inHunk && (strings.HasPrefix(line, "Binary files") || strings.HasPrefix(line, "GIT binary patch")):
 			cur.Binary = true
+		case !inHunk && strings.HasPrefix(line, "--- "):
+			// ---/+++ são a fonte confiável do caminho: o cabeçalho
+			// "diff --git a/x b/x" é ambíguo com espaços no nome, e o
+			// Git separa caminho e timestamp com um tab.
+			if p := headerPath(line[4:], "a/"); p != "" {
+				cur.OldPath = p
+				if cur.Status == StatusDeleted {
+					cur.Path = p
+				}
+			}
 		case !inHunk && strings.HasPrefix(line, "+++ "):
-			p := strings.TrimSuffix(strings.TrimPrefix(line, "+++ "), "\t")
-			if strings.HasPrefix(p, "b/") {
-				cur.Path = p[2:]
+			if p := headerPath(line[4:], "b/"); p != "" {
+				cur.Path = p
 			}
 		case strings.HasPrefix(line, "@@"):
 			inHunk = true
@@ -103,4 +118,27 @@ func parseHunkStart(h string) int {
 		return 0
 	}
 	return n
+}
+
+// headerPath extrai o caminho de uma linha ---/+++ (sem o prefixo a/ ou b/).
+func headerPath(rest, prefix string) string {
+	if i := strings.IndexByte(rest, '\t'); i >= 0 {
+		rest = rest[:i]
+	}
+	rest = unquotePath(rest)
+	if rest == "/dev/null" {
+		return ""
+	}
+	return strings.TrimPrefix(rest, prefix)
+}
+
+// unquotePath desfaz a citação estilo C que o Git usa para caminhos com
+// caracteres de controle (tab, quebra de linha, aspas).
+func unquotePath(p string) string {
+	if len(p) >= 2 && p[0] == '"' {
+		if unq, err := strconv.Unquote(p); err == nil {
+			return unq
+		}
+	}
+	return p
 }
